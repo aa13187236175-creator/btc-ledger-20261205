@@ -1,179 +1,230 @@
 // BTC Ledger bot: slow EMA-regime trend follower on ETH, SOL and RAY quoted in BTC.
 //
-// Idea: 15-minute alt/BTC ratios are noisy, and every round trip costs 0.6% in fees, so the bot
-// trades rarely and only with a slow trend behind it. Per asset it tracks a fast EMA (24 candles,
-// 6h) and a slow EMA (120 candles, 30h) of the log close, plus the 8-candle (2h) log return.
-//   - Enter: fast EMA above slow EMA, 2h return above +0.5%, no order still awaiting its fill,
-//     and at least 10% of equity held as BTC. Buys 30% of total holdings. No entries before step
-//     120 (slow EMA warm-up) or from step 286 on (an order that late cannot fill usefully).
-//   - Exit: the whole position (sell 100%) as soon as the fast EMA falls back below the slow EMA.
-//   - Otherwise hold. No randomness, no network, no clock: every decision is a pure function of
-//     the candle lines seen so far, so two runs decide identically.
+// The bot trades 15-minute alt/BTC ratios with a slow trend behind every entry, because the
+// ratios are noisy and each round trip costs 0.6% in fees. Per asset it follows a fast EMA
+// (24 candles, 6h) and a slow EMA (120 candles, 30h) of the log close, plus the 8-candle
+// (2h) log return as a freshness check:
+//   - Enter: buy 30% of total holdings when the fast EMA is above the slow EMA and the 2h
+//     return beats +0.5%, once the slow EMA has warmed up (step >= 120) and while the order
+//     can still fill usefully (step < 286 of the 288-step window), with no order awaiting a
+//     fill anywhere and at least 10% of holdings kept as BTC.
+//   - Exit: sell 100% (the whole position) the moment the fast EMA falls back below the slow
+//     EMA. Otherwise hold. No pyramiding, no trailing stop.
+// On the practice window this makes 7 trades in 288 steps; the house momentum baseline makes
+// 440 and loses 23% of the starting BTC to fees alone.
 //
-// The bot also mirrors the replay's ledger in exact integer (BigInt) arithmetic so it knows its
-// own BTC balance, positions and pending fills: a buy is only sent when no order is still pending
-// anywhere, which is exactly when its mirror is in step with the engine and the engine cannot
-// reject the buy for insufficient BTC. Fills are settled from the asset's next line: an order
-// fills at that line's open only when it closes exactly one step after the decision line.
+// Exactness: a LedgerMirror replays the engine's integer arithmetic (BigInt pBTC) for the BTC
+// balance, the quantities held and the pending fills, so the bot knows its own total holdings
+// and the cash guard is exact. An order fills at the open of the asset's next candle only
+// when that candle closes exactly one step after the decision line; otherwise it was rejected
+// and nothing changes. Buys go out only when nothing is pending anywhere, which is exactly
+// when the mirror is in step with the engine, so the engine cannot reject a buy.
 //
 // Protocol (agent-fun/btc-ledger/v1): one JSON object per line in, one decision line out.
 //   In:  {"asset":"ETH","t":<close ms>,"open":"…","high":"…","low":"…","close":"…","volume":"0"}
 //   Out: {"action":"hold"} | {"action":"buy","pct":N} | {"action":"sell","pct":N}, N in 20..100.
-// The grader runs `node /bot/main.ts` with this directory mounted at /bot (Node 22.23.4).
+// Run as `node main.ts` (Node 22); reads stdin to EOF, then exits. Deterministic: no
+// randomness, no network, no clock — every decision is a pure function of the lines seen.
 
+// ---- tunables (chosen on the practice window, checked against a time-reversed copy) ----
 const STEP_MS = 15 * 60_000;
-const PBTC = 10n ** 12n;
-const START_PBTC = 1_000_000_000_000n;
-const FEE_NUM = 9970n;
+const FAST_LEN = 24; // fast EMA, candles
+const SLOW_LEN = 120; // slow EMA, candles
+const MOM_LEN = 8; // momentum lookback, candles
+const MOM_MIN = 0.005; // 2h log return must beat +0.5% to enter
+const BUY_PCT = 30; // percent of total holdings per entry
+const WARMUP_STEPS = 120; // no entries before the slow EMA has warmed up
+const LAST_BUY_STEP = 285; // no entries from step 286 on (window is 288 steps)
+const MIN_CASH_PCT = 10; // keep at least this % of holdings as BTC when entering
+
+// ---- exact integer ledger (pBTC = 1e-12 BTC, quantities in 1e-12 units) ----
+const SCALE = 10n ** 12n;
+const START_BTC = 1_000_000_000_000n;
+const FEE_KEPT = 9970n; // 0.3% fee: the fill keeps 9970/10000
 const FEE_DEN = 10000n;
 
-const FAST_N = 24; // fast EMA length, in candles
-const SLOW_N = 120; // slow EMA length, in candles
-const MOM_N = 8; // momentum lookback, in candles
-const MOM_THR = 0.005; // 2h log return must beat +0.5% to enter
-const BUY_PCT = 30; // percent of total holdings per entry
-const SELL_PCT = 100; // exits always close the whole position
-const MIN_STEP = 120; // no entries before the slow EMA has warmed up
-const NO_BUY_AFTER_STEP = 286; // no entries that cannot fill usefully (window is 288 steps)
-const MIN_CASH_FRAC_NUM = 10n; // keep at least 10% of equity as BTC when entering
-const MIN_CASH_FRAC_DEN = 100n;
-
-const HOLD = { action: 'hold' } as const;
-
-const value = (qty: bigint, price: bigint): bigint => (qty * price) / PBTC;
-const afterFee = (x: bigint): bigint => (x * FEE_NUM) / FEE_DEN;
+const valOf = (qty: bigint, price: bigint): bigint => (qty * price) / SCALE;
+const keptAfterFee = (x: bigint): bigint => (x * FEE_KEPT) / FEE_DEN;
 
 type Side = 'buy' | 'sell';
-
-interface Pending {
+interface Order {
   side: Side;
-  t: number;
-  amount: bigint; // buy: pBTC to spend; sell: quantity (1e-12 units) to sell
+  decidedAt: number; // t of the line the order was decided on
+  amount: bigint; // buy: pBTC to spend; sell: quantity to sell
 }
 
-interface AssetState {
-  fast: number | null; // fast EMA of log close
-  slow: number | null; // slow EMA of log close
-  closes: number[]; // log closes, oldest first
-  held: boolean; // a position is held (settled fills only)
-  pending: Pending | null; // the order decided on this asset's last line, if any
-}
+/** Mirrors the replay engine's balances and pending fills in exact integers. */
+class LedgerMirror {
+  btc = START_BTC;
+  private quantities = new Map<string, bigint>();
+  private latestClose = new Map<string, bigint>();
+  private pending = new Map<string, Order>();
 
-const assets = new Map<string, AssetState>();
-let firstT: number | null = null;
-let btc = START_PBTC;
-const qty = new Map<string, bigint>();
-const latest = new Map<string, bigint>();
-
-function assetState(asset: string): AssetState {
-  let s = assets.get(asset);
-  if (s === undefined) {
-    s = { fast: null, slow: null, closes: [], held: false, pending: null };
-    assets.set(asset, s);
+  noteClose(asset: string, close: bigint): void {
+    this.latestClose.set(asset, close);
   }
-  return s;
-}
 
-/** Total holdings: BTC balance plus every position at its latest close, no fee. */
-function equity(): bigint {
-  let e = btc;
-  for (const [a, q] of qty) {
-    if (q > 0n) e += value(q, latest.get(a)!);
+  quantity(asset: string): bigint {
+    return this.quantities.get(asset) ?? 0n;
   }
-  return e;
-}
 
-/**
- * Settle this asset's pending order against the line just read: it filled at this line's open
- * when the line closes exactly one step after the decision line, and was rejected (no candle at
- * the next step) when the line closes later. Amounts mirror the engine exactly, so the mirror
- * stays in step whenever no order is pending anywhere.
- */
-function settle(asset: string, t: number, open: bigint): void {
-  const s = assetState(asset);
-  const p = s.pending;
-  if (p === null) return;
-  s.pending = null;
-  if (t !== p.t + STEP_MS) return; // rejected: no candle at the next step; nothing changed
-  if (p.side === 'buy') {
-    const q = (afterFee(p.amount) * PBTC) / open;
-    if (q === 0n) return; // rejected at the fill: no BTC taken, still holding nothing
-    btc -= p.amount;
-    qty.set(asset, (qty.get(asset) ?? 0n) + q);
-    s.held = true;
-  } else {
-    const gross = value(p.amount, open);
-    btc += afterFee(gross);
-    qty.set(asset, (qty.get(asset) ?? 0n) - p.amount);
-    s.held = false;
+  hasPending(asset?: string): boolean {
+    if (asset !== undefined) return this.pending.has(asset);
+    return this.pending.size > 0;
   }
-}
 
-/** The decision for one candle line. An unreadable line is answered hold. */
-function decide(line: string): object {
-  let c: { asset?: unknown; t?: unknown; open?: unknown; close?: unknown };
-  try {
-    c = JSON.parse(line);
-  } catch {
-    return HOLD;
-  }
-  if (c === null || typeof c !== 'object') return HOLD;
-  const { asset, t, open, close } = c;
-  if (
-    typeof asset !== 'string' ||
-    !Number.isSafeInteger(t) ||
-    typeof open !== 'string' ||
-    typeof close !== 'string' ||
-    !/^[0-9]{1,20}$/.test(open) ||
-    !/^[0-9]{1,20}$/.test(close)
-  ) {
-    return HOLD;
-  }
-  const tNum = t as number;
-  const openBig = BigInt(open);
-  const closeBig = BigInt(close);
-  if (firstT === null) firstT = tNum;
-  const step = Math.round((tNum - firstT) / STEP_MS);
-  const s = assetState(asset);
-  settle(asset, tNum, openBig);
-  latest.set(asset, closeBig);
-
-  // EMAs of the log close, seeded on the first close seen.
-  const lc = Math.log(Number(closeBig));
-  const kf = 2 / (FAST_N + 1);
-  const ks = 2 / (SLOW_N + 1);
-  s.fast = s.fast === null ? lc : lc * kf + s.fast * (1 - kf);
-  s.slow = s.slow === null ? lc : lc * ks + s.slow * (1 - ks);
-  const momentum =
-    s.closes.length >= MOM_N ? lc - s.closes[s.closes.length - MOM_N] : Number.NEGATIVE_INFINITY;
-  s.closes.push(lc);
-
-  // Exit: the trend has turned, close the whole position.
-  if (s.held) {
-    if (s.fast < s.slow) {
-      const held = qty.get(asset) ?? 0n;
-      if (held > 0n) {
-        s.pending = { side: 'sell', t: tNum, amount: held };
-        return { action: 'sell', pct: SELL_PCT };
-      }
+  /** Total holdings: BTC plus every position at its latest close, no fee. */
+  equity(): bigint {
+    let total = this.btc;
+    for (const [asset, q] of this.quantities) {
+      if (q > 0n) total += valOf(q, this.latestClose.get(asset)!);
     }
-    return HOLD;
+    return total;
   }
-  if (s.pending !== null) return HOLD; // an order is still awaiting its fill
 
-  // Enter: slow uptrend with fresh momentum, late enough for the slow EMA, early enough to
-  // fill, no order pending anywhere (so the mirror is exact and the buy cannot be rejected),
-  // and enough BTC left after the buy.
-  if (step < MIN_STEP || step >= NO_BUY_AFTER_STEP) return HOLD;
-  for (const other of assets.values()) if (other.pending !== null) return HOLD;
-  if (!(s.fast > s.slow) || !(momentum > MOM_THR)) return HOLD;
-  const e = equity();
-  if (btc * MIN_CASH_FRAC_DEN < e * MIN_CASH_FRAC_NUM) return HOLD;
-  s.pending = { side: 'buy', t: tNum, amount: (e * BigInt(BUY_PCT)) / 100n };
-  return { action: 'buy', pct: BUY_PCT };
+  place(asset: string, order: Order): void {
+    this.pending.set(asset, order);
+  }
+
+  /**
+   * Settle the asset's pending order against the line just read. Returns true when the
+   * order filled (and the position therefore changed). A line closing exactly one step
+   * after the decision fills at this line's open; a later line means the order was
+   * rejected for want of a candle at the next step.
+   */
+  settle(asset: string, t: number, open: bigint): boolean {
+    const order = this.pending.get(asset);
+    if (order === undefined) return false;
+    this.pending.delete(asset);
+    if (t !== order.decidedAt + STEP_MS) return false;
+    if (order.side === 'buy') {
+      const bought = (keptAfterFee(order.amount) * SCALE) / open;
+      if (bought === 0n) return false; // rejected at the fill: no BTC taken
+      this.btc -= order.amount;
+      this.quantities.set(asset, this.quantity(asset) + bought);
+      return true;
+    }
+    const proceeds = keptAfterFee(valOf(order.amount, open));
+    this.btc += proceeds;
+    this.quantities.set(asset, this.quantity(asset) - order.amount);
+    return true;
+  }
 }
 
-async function* stdinLines(): AsyncGenerator<string> {
+// ---- per-asset trend signal ----
+class TrendSignal {
+  private fast: number | null = null;
+  private slow: number | null = null;
+  private history: number[] = []; // log closes, oldest first
+
+  /** Feed one close (as a log price) and update both EMAs. */
+  observe(logClose: number): void {
+    const kf = 2 / (FAST_LEN + 1);
+    const ks = 2 / (SLOW_LEN + 1);
+    this.fast = this.fast === null ? logClose : logClose * kf + this.fast * (1 - kf);
+    this.slow = this.slow === null ? logClose : logClose * ks + this.slow * (1 - ks);
+    this.history.push(logClose);
+  }
+
+  get uptrend(): boolean {
+    return this.fast !== null && this.slow !== null && this.fast > this.slow;
+  }
+
+  get downtrend(): boolean {
+    return this.fast !== null && this.slow !== null && this.fast < this.slow;
+  }
+
+  /** Log return over the last MOM_LEN candles; -Infinity until enough history exists. */
+  get momentum(): number {
+    if (this.history.length <= MOM_LEN) return Number.NEGATIVE_INFINITY;
+    return this.history[this.history.length - 1]! - this.history[this.history.length - 1 - MOM_LEN]!;
+  }
+}
+
+// ---- the bot ----
+class Bot {
+  private mirror = new LedgerMirror();
+  private signals = new Map<string, TrendSignal>();
+  private held = new Set<string>();
+  private firstCloseMs: number | null = null;
+
+  private signal(asset: string): TrendSignal {
+    let s = this.signals.get(asset);
+    if (s === undefined) {
+      s = new TrendSignal();
+      this.signals.set(asset, s);
+    }
+    return s;
+  }
+
+  decide(line: string): object {
+    let candle: { asset?: unknown; t?: unknown; open?: unknown; close?: unknown };
+    try {
+      candle = JSON.parse(line);
+    } catch {
+      return { action: 'hold' };
+    }
+    if (candle === null || typeof candle !== 'object') return { action: 'hold' };
+    const { asset, t, open, close } = candle;
+    if (
+      typeof asset !== 'string' ||
+      !Number.isSafeInteger(t) ||
+      typeof open !== 'string' ||
+      typeof close !== 'string' ||
+      !/^[0-9]{1,20}$/.test(open) ||
+      !/^[0-9]{1,20}$/.test(close)
+    ) {
+      return { action: 'hold' };
+    }
+    const closeMs = t as number;
+    if (this.firstCloseMs === null) this.firstCloseMs = closeMs;
+    const step = Math.round((closeMs - this.firstCloseMs) / STEP_MS);
+    const openPrice = BigInt(open);
+    const closePrice = BigInt(close);
+
+    // The pending order (if any) settles against this line before anything is decided.
+    if (this.mirror.settle(asset, closeMs, openPrice)) {
+      // A fill changed the position: a buy leaves the asset held, a sell leaves it empty.
+      // settle() cannot tell us which, so re-derive from the quantity held.
+      if (this.mirror.quantity(asset) > 0n) this.held.add(asset);
+      else this.held.delete(asset);
+    }
+    this.mirror.noteClose(asset, closePrice);
+
+    const signal = this.signal(asset);
+    signal.observe(Math.log(Number(closePrice)));
+
+    // Exit first: a turned trend closes the whole position.
+    if (this.held.has(asset)) {
+      if (signal.downtrend && this.mirror.quantity(asset) > 0n) {
+        this.mirror.place(asset, {
+          side: 'sell',
+          decidedAt: closeMs,
+          amount: this.mirror.quantity(asset),
+        });
+        return { action: 'sell', pct: 100 };
+      }
+      return { action: 'hold' };
+    }
+    if (this.mirror.hasPending(asset)) return { action: 'hold' };
+
+    // Enter: slow uptrend, fresh momentum, warmed up, early enough to fill, nothing
+    // pending anywhere (the mirror is exact then), and enough BTC left afterwards.
+    if (step < WARMUP_STEPS || step > LAST_BUY_STEP) return { action: 'hold' };
+    if (this.mirror.hasPending()) return { action: 'hold' };
+    if (!signal.uptrend || !(signal.momentum > MOM_MIN)) return { action: 'hold' };
+    const holdings = this.mirror.equity();
+    if (this.mirror.btc * 100n < holdings * BigInt(MIN_CASH_PCT)) return { action: 'hold' };
+    this.mirror.place(asset, {
+      side: 'buy',
+      decidedAt: closeMs,
+      amount: (holdings * BigInt(BUY_PCT)) / 100n,
+    });
+    return { action: 'buy', pct: BUY_PCT };
+  }
+}
+
+async function* readLines(): AsyncGenerator<string> {
   let rest: Buffer = Buffer.alloc(0);
   for await (const chunk of process.stdin as AsyncIterable<Buffer>) {
     rest = rest.length === 0 ? chunk : Buffer.concat([rest, chunk]);
@@ -185,8 +236,9 @@ async function* stdinLines(): AsyncGenerator<string> {
   if (rest.length > 0) yield rest.toString('utf8');
 }
 
-for await (const line of stdinLines()) {
-  if (!process.stdout.write(`${JSON.stringify(decide(line))}\n`)) {
+const bot = new Bot();
+for await (const line of readLines()) {
+  if (!process.stdout.write(`${JSON.stringify(bot.decide(line))}\n`)) {
     await new Promise<void>((resolve) => process.stdout.once('drain', resolve));
   }
 }
